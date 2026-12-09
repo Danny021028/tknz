@@ -1,2 +1,10 @@
 .DS_Store
 llama3.2.c/
+
+# Python and simulator artifacts
+__pycache__/
+*.py[cod]
+obj_dir/
+**/sim/work/
+**/sim/transcript
+**/sim/*.wlf

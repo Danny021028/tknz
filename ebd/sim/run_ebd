@@ -1,2 +1,0 @@
-source /vol/eecs392/env/modelsim.env
-vsim -do ebd_sim.do
