@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+sim/work/
+sim/transcript
+sim/*.wlf
+obj_dir/

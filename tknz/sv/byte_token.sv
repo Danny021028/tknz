@@ -1,6 +1,4 @@
 module byte_token #(
-    parameter int MAX_PAIR_BUCKETS = 524288,
-    parameter int MAX_PAIR_ENTRIES = 300000,
     parameter int SCORE_W          = 17
     )(
     input  logic        clk,
@@ -8,8 +6,17 @@ module byte_token #(
 
     input  logic        in_valid,
     output logic        in_ready,
-    input  logic [7:0]  byte_in,
+    input  logic [7:0]  in_byte,
     input  logic        in_last,
+
+
+    output logic        lookup_req_valid,
+    input  logic        lookup_req_ready,
+    output logic [31:0] lookup_req_left,
+    output logic [31:0] lookup_req_right,
+    input  logic        lookup_done,
+    input  logic        lookup_match_valid,
+    input  logic [SCORE_W-1:0] lookup_merge_score,
 
     output logic        out_valid,
     input  logic        out_ready,
@@ -19,7 +26,7 @@ module byte_token #(
     );
 
     localparam logic [31:0] INVALID_ID    = 32'hFFFFFFFF;
-    localparam logic [SCORE_W-1:0] INVALID_SCORE_RANK = {SCORE_W{1'b1}};
+    localparam logic [SCORE_W-1:0] INVALID_SCORE = {SCORE_W{1'b1}};
 
     typedef enum logic [2:0] {
         S_EMPTY,
@@ -40,12 +47,6 @@ module byte_token #(
     logic        next_last;
 
     logic [SCORE_W-1:0] pending_pair_score;
-
-    logic        pair_start;
-    logic        pair_done;
-    logic        pair_match_valid;
-    logic [31:0] pair_merge_token_id;
-    logic [SCORE_W-1:0] pair_merge_score_rank;
 
     localparam logic [7:0] BYTE_TOKEN_ID [0:255] = '{
         8'hbc, 8'hbd, 8'hbe, 8'hbf, 8'hc0, 8'hc1, 8'hc2, 8'hc3,
@@ -82,23 +83,11 @@ module byte_token #(
         8'hb4, 8'hb5, 8'hb6, 8'hb7, 8'hb8, 8'hb9, 8'hba, 8'hbb
     };
 
-    lookup_token #(
-        .MAX_PAIR_BUCKETS(MAX_PAIR_BUCKETS),
-        .MAX_PAIR_ENTRIES(MAX_PAIR_ENTRIES),
-        .SCORE_W(SCORE_W)
-    ) u_lookup_token (
-        .clk(clk),
-        .rst_n(rst_n),
-        .start(pair_start),
-        .left_token_id(cur_token_id),
-        .right_token_id(next_token_id),
-        .done(pair_done),
-        .match_valid(pair_match_valid),
-        .merge_token_id(pair_merge_token_id),
-        .merge_score_rank(pair_merge_score_rank)
-    );
+    assign lookup_req_valid = (state == S_START_LOOKUP);
+    assign lookup_req_left = cur_token_id;
+    assign lookup_req_right = next_token_id;
 
-    assign table_token_id   = BYTE_TOKEN_ID[byte_in];
+    assign table_token_id   = BYTE_TOKEN_ID[in_byte];
     assign in_ready         = ((state == S_EMPTY) && (!out_valid || out_ready)) || (state == S_ACCEPT);
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -107,27 +96,25 @@ module byte_token #(
             cur_token_id   <= INVALID_ID;
             next_token_id  <= INVALID_ID;
             next_last      <= 1'b0;
-            pair_start     <= 1'b0;
             out_valid      <= 1'b0;
             out_token_id   <= INVALID_ID;
             out_last       <= 1'b0;
-            out_pair_score <= INVALID_SCORE_RANK;
-            pending_pair_score <= INVALID_SCORE_RANK;
+            out_pair_score <= INVALID_SCORE;
+            pending_pair_score <= INVALID_SCORE;
         end else begin
-            pair_start <= 1'b0;
 
             if (out_valid && out_ready)
                 out_valid <= 1'b0;
 
             case (state)
                 S_EMPTY: begin
-                    if (!out_valid && in_valid) begin
+                    if (in_valid && in_ready) begin
                         cur_token_id <= {24'd0, table_token_id};
                         if (in_last) begin
                             out_valid          <= 1'b1;
                             out_token_id       <= {24'd0, table_token_id};
                             out_last           <= 1'b1;
-                            out_pair_score     <= INVALID_SCORE_RANK;
+                            out_pair_score     <= INVALID_SCORE;
                             state              <= S_EMPTY;
                         end else begin
                             state <= S_ACCEPT;
@@ -144,13 +131,13 @@ module byte_token #(
                 end
 
                 S_START_LOOKUP: begin
-                    pair_start <= 1'b1;
-                    state      <= S_WAIT_LOOKUP;
+                    if (lookup_req_ready)
+                        state <= S_WAIT_LOOKUP;
                 end
 
                 S_WAIT_LOOKUP: begin
-                    if (pair_done) begin
-                        pending_pair_score <= pair_match_valid ? pair_merge_score_rank : INVALID_SCORE_RANK;
+                    if (lookup_done) begin
+                        pending_pair_score <= lookup_match_valid ? lookup_merge_score : INVALID_SCORE;
                         state                   <= S_EMIT_CUR;
                     end
                 end
@@ -176,7 +163,7 @@ module byte_token #(
                         out_valid           <= 1'b1;
                         out_token_id        <= next_token_id;
                         out_last            <= 1'b1;
-                        out_pair_score      <= INVALID_SCORE_RANK;
+                        out_pair_score      <= INVALID_SCORE;
                         state               <= S_EMPTY;
                     end
                 end

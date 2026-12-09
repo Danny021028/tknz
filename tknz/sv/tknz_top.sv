@@ -1,132 +1,76 @@
 `timescale 1ns/1ps
 
 module tknz_top #(
-    parameter int MAX_TOKENS       = 512,
-    parameter int MAX_PAIR_BUCKETS = 524288,
-    parameter int MAX_PAIR_ENTRIES = 300000,
-    parameter int FIFO_DEPTH       = 16,
-    parameter int SCORE_W          = 17,
-    parameter int LEN_W            = 10
+    parameter MEM_DIR = "../sim/",
+    parameter int MAX_TOKENS = 512,
+    parameter int MAX_PAIR_ENTRIES = 280147,
+    parameter int FIFO_DEPTH = 16,
+    parameter int SCORE_W = 17
 )(
-    input  logic        clk,
-    input  logic        rst_n,
-
-    input  logic        in_valid,
-    input  logic [7:0]  in_byte,
-    input  logic        in_last,
-    output logic        in_ready,
-
-    output logic        out_valid,
-    output logic        out_last,
+    input logic clk, rst_n,
+    input logic in_valid,
+    input logic [7:0] in_byte,
+    input logic in_last,
+    output logic in_ready,
+    output logic out_valid,
+    input logic out_ready,
+    output logic out_last,
+    output logic out_piece_last,
+    output logic out_is_special,
     output logic [31:0] out_token_len,
     output logic [31:0] out_token_id
 );
+    logic pcre_out_valid, pcre_out_ready, pcre_out_is_special, pcre_out_piece_last, pcre_out_text_last;
+    logic [7:0] pcre_out_byte;
+    logic [31:0] pcre_out_token_id;
+    logic merge_in_valid, merge_in_ready;
+    logic merge_out_valid, merge_out_ready, merge_out_last;
+    logic [31:0] merge_out_token_len, merge_out_token_id;
+    logic draining, final_piece;
 
-    localparam int FIFO_W = 32 + 1 + SCORE_W;
-
-    logic               byte_out_valid;
-    logic               byte_out_ready;
-    logic [31:0]        byte_out_token_id;
-    logic               byte_out_last;
-    logic [SCORE_W-1:0] byte_out_pair_score;
-
-    logic               fifo_out_valid;
-    logic               fifo_out_ready;
-    logic [31:0]        fifo_out_token_id;
-    logic               fifo_out_last;
-    logic [SCORE_W-1:0] fifo_out_pair_score;
-    logic [FIFO_W-1:0]  fifo_in_data;
-    logic [FIFO_W-1:0]  fifo_out_data;
-
-    logic [$clog2(MAX_TOKENS):0] score_load_idx;
-    logic               score_clear;
-    logic               score_write_en;
-    logic [$clog2(MAX_TOKENS):0] score_write_idx;
-    logic [SCORE_W-1:0] score_write_rank;
-    logic               score_inv_en;
-    logic [$clog2(MAX_TOKENS):0] score_inv_idx;
-    logic               best_valid;
-    logic [$clog2(MAX_TOKENS):0] best_idx;
-
-    byte_token #(
-        .MAX_PAIR_BUCKETS(MAX_PAIR_BUCKETS),
-        .MAX_PAIR_ENTRIES(MAX_PAIR_ENTRIES),
-        .SCORE_W(SCORE_W)
-    ) u_byte_token (
-        .clk(clk),
-        .rst_n(rst_n),
-        .in_valid(in_valid),
-        .in_ready(in_ready),
-        .byte_in(in_byte),
-        .in_last(in_last),
-        .out_valid(byte_out_valid),
-        .out_ready(byte_out_ready),
-        .out_token_id(byte_out_token_id),
-        .out_last(byte_out_last),
-        .out_pair_score(byte_out_pair_score)
+    pcre_top #(.MAX_BYTES(MAX_TOKENS), .FIFO_DEPTH(FIFO_DEPTH)) u_pcre (
+        .clk(clk), .rst_n(rst_n),
+        .in_valid(in_valid), .in_ready(in_ready), .in_byte(in_byte), .in_last(in_last),
+        .out_valid(pcre_out_valid), .out_ready(pcre_out_ready), .out_byte(pcre_out_byte),
+        .out_is_special(pcre_out_is_special), .out_token_id(pcre_out_token_id),
+        .out_piece_last(pcre_out_piece_last), .out_text_last(pcre_out_text_last)
     );
 
-    assign fifo_in_data = {byte_out_last, byte_out_pair_score, byte_out_token_id};
-    assign {fifo_out_last, fifo_out_pair_score, fifo_out_token_id} = fifo_out_data;
-
-    stream_fifo #(
-        .WIDTH(FIFO_W),
-        .DEPTH(FIFO_DEPTH)
-    ) u_stream_fifo (
-        .clk(clk),
-        .rst_n(rst_n),
-        .in_valid(byte_out_valid),
-        .in_ready(byte_out_ready),
-        .in_data(fifo_in_data),
-        .out_valid(fifo_out_valid),
-        .out_ready(fifo_out_ready),
-        .out_data(fifo_out_data)
-    );
-
-    score_select_tree #(
+    merge_top #(
+        .MEM_DIR(MEM_DIR),
         .MAX_TOKENS(MAX_TOKENS),
+        .MAX_PAIR_ENTRIES(MAX_PAIR_ENTRIES), .FIFO_DEPTH(FIFO_DEPTH),
         .SCORE_W(SCORE_W)
-    ) u_score_select_tree (
-        .clk(clk),
-        .rst_n(rst_n),
-        .clear(score_clear),
-        .load_en(fifo_out_valid && fifo_out_ready),
-        .load_idx(score_load_idx),
-        .load_score(fifo_out_pair_score),
-        .write_en(score_write_en),
-        .write_idx(score_write_idx),
-        .write_score(score_write_rank),
-        .inv_en(score_inv_en),
-        .inv_idx(score_inv_idx),
-        .best_valid(best_valid),
-        .best_idx(best_idx)
+    ) u_merge (
+        .clk(clk), .rst_n(rst_n),
+        .in_valid(merge_in_valid),
+        .in_ready(merge_in_ready), .in_byte(pcre_out_byte), .in_last(pcre_out_piece_last),
+        .out_valid(merge_out_valid), .out_ready(merge_out_ready), .out_last(merge_out_last),
+        .out_token_len(merge_out_token_len), .out_token_id(merge_out_token_id)
     );
 
-    select_token #(
-        .MAX_TOKENS(MAX_TOKENS),
-        .MAX_PAIR_BUCKETS(MAX_PAIR_BUCKETS),
-        .MAX_PAIR_ENTRIES(MAX_PAIR_ENTRIES),
-        .SCORE_W(SCORE_W),
-        .LEN_W(LEN_W)
-    ) u_select_token (
-        .clk(clk),
-        .rst_n(rst_n),
-        .in_valid(fifo_out_valid),
-        .in_ready(fifo_out_ready),
-        .in_token_id(fifo_out_token_id),
-        .in_last(fifo_out_last),
-        .score_load_idx(score_load_idx),
-        .score_clear(score_clear),
-        .score_write_en(score_write_en),
-        .score_write_idx(score_write_idx),
-        .score_write_rank(score_write_rank),
-        .score_inv_en(score_inv_en),
-        .score_inv_idx(score_inv_idx),
-        .best_valid(best_valid),
-        .best_idx(best_idx),
-        .out_valid(out_valid),
-        .out_last(out_last),
-        .out_token_len(out_token_len),
-        .out_token_id(out_token_id)
-    );
+    // Drain each piece before bypassing a special token or starting the next piece.
+    assign merge_in_valid = pcre_out_valid && !pcre_out_is_special && !draining;
+    assign pcre_out_ready = !draining && (pcre_out_is_special ? out_ready : merge_in_ready);
+    assign merge_out_ready = draining && out_ready;
+    assign out_valid = draining ? merge_out_valid : (pcre_out_valid && pcre_out_is_special);
+    assign out_is_special = !draining && pcre_out_is_special;
+    assign out_token_id = draining ? merge_out_token_id : pcre_out_token_id;
+    assign out_token_len = draining ? merge_out_token_len : 32'd0;
+    assign out_piece_last = draining ? merge_out_last : 1'b1;
+    assign out_last = draining ? (merge_out_last && final_piece) : pcre_out_text_last;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            draining <= 1'b0;
+            final_piece <= 1'b0;
+        end else begin
+            if (pcre_out_valid && pcre_out_ready && !pcre_out_is_special && pcre_out_piece_last) begin
+                draining <= 1'b1;
+                final_piece <= pcre_out_text_last;
+            end
+            if (draining && merge_out_valid && merge_out_ready && merge_out_last)
+                draining <= 1'b0;
+        end
+    end
 endmodule

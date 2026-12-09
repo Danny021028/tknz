@@ -1,107 +1,170 @@
 `timescale 1ns/1ps
 
+// Rows are sorted by right token ID. One probe reads two adjacent entries.
 module lookup_token #(
-    parameter int MAX_PAIR_BUCKETS = 524288,
-    parameter int MAX_PAIR_ENTRIES = 300000,
-    parameter int SCORE_W          = 17
+    parameter MAX_PAIR_ENTRIES = 280147,
+    parameter SCORE_W = 17,
+    parameter MEM_DIR = "../sim/"
 )(
-    input  logic        clk,
-    input  logic        rst_n,
-    input  logic        start,
-    input  logic [31:0] left_token_id,
-    input  logic [31:0] right_token_id,
-    output logic        done,
-    output logic        match_valid,
-    output logic [31:0] merge_token_id,
-    output logic [SCORE_W-1:0] merge_score_rank
+    input wire clk, rst_n, start,
+    input wire [31:0] left_token_id, right_token_id,
+    output reg done, match_valid,
+    output reg [SCORE_W-1:0] merge_score_rank
 );
+    localparam integer VOCAB_SIZE = 128256;
+    localparam integer PAIR_COUNT = 280147;
+    localparam integer ENTRY_BASE = 42753; // ceil((VOCAB_SIZE + 1) / 3)
+    localparam integer ROM_WORDS = 182827; // ENTRY_BASE + ceil(PAIR_COUNT / 2)
+    localparam integer TOKEN_ID_W = 17;
+    localparam integer OFFSET_W = 19;
+    localparam integer ENTRY_W = 2 * TOKEN_ID_W;
+    localparam integer ROM_W = 2 * ENTRY_W;
+    localparam integer OFFSETS_PER_WORD = 3;
+    localparam integer ROM_ADDR_W = $clog2(ROM_WORDS);
+    localparam integer DIR_ADDR_W = $clog2(ENTRY_BASE);
 
-    localparam logic [31:0] INVALID_ID = 32'hFFFFFFFF;
-    localparam logic [31:0] INVALID_PTR = 32'hFFFFFFFF;
-    localparam logic [SCORE_W-1:0] INVALID_SCORE = {SCORE_W{1'b1}};
+    typedef enum logic [1:0] {IDLE, DIRECTORY, DIRECTORY_NEXT, PROBE} state_t;
+    state_t state;
+    reg [TOKEN_ID_W-1:0] target_right_id;
+    reg [1:0] dir_slot;
+    reg [DIR_ADDR_W-1:0] dir_word_addr;
+    reg [OFFSET_W-1:0] saved_row_begin, search_begin, search_end, probe_base;
+    reg [ROM_W-1:0] rom_data;
+    reg rom_rd_en;
+    reg [ROM_ADDR_W-1:0] rom_addr;
 
-    logic [31:0] pair_meta        [0:1];
-    logic [31:0] pair_bucket_head [0:MAX_PAIR_BUCKETS-1];
-    logic [31:0] pair_next        [0:MAX_PAIR_ENTRIES-1];
-    logic [31:0] pair_left_id     [0:MAX_PAIR_ENTRIES-1];
-    logic [31:0] pair_right_id    [0:MAX_PAIR_ENTRIES-1];
-    logic [31:0] pair_merged_id   [0:MAX_PAIR_ENTRIES-1];
-    logic [SCORE_W-1:0] pair_score_rank [0:MAX_PAIR_ENTRIES-1];
+    // Directory word, low to high: three OFFSET_W-bit offsets, then padding.
+    // Entry word, low to high: {right ID, merged ID} for even and odd entries.
+    (* rom_style = "block" *) reg [ROM_W-1:0] mem [0:ROM_WORDS-1];
+    initial $readmemh({MEM_DIR, "vocab.mem"}, mem);
 
-    logic        busy;
-    logic [31:0] search_left_id;
-    logic [31:0] search_right_id;
-    logic [31:0] entry_idx;
-    logic [31:0] bucket_count;
-    logic [31:0] entry_count;
-
-    initial begin
-        $readmemh("pair_meta.mem",        pair_meta);
-        $readmemh("pair_bucket_head.mem", pair_bucket_head);
-        $readmemh("pair_next.mem",        pair_next);
-        $readmemh("pair_left_id.mem",     pair_left_id);
-        $readmemh("pair_right_id.mem",    pair_right_id);
-        $readmemh("pair_merged_id.mem",   pair_merged_id);
-        $readmemh("pair_score_rank.mem",  pair_score_rank);
+    always @(posedge clk) begin
+        if (rom_rd_en)
+            rom_data <= mem[rom_addr];
     end
 
-    function automatic [31:0] pair_hash(
-        input logic [31:0] left_id,
-        input logic [31:0] right_id,
-        input logic [31:0] bucket_count_in
-    );
-        logic [31:0] mixed;
-        begin
-            mixed = ((left_id * 32'h1F123BB5) ^ (right_id * 32'h5BD1E995));
-            pair_hash = mixed & (bucket_count_in - 1);
-        end
-    endfunction
+    wire valid_input = left_token_id < VOCAB_SIZE && right_token_id < VOCAB_SIZE
+                       && MAX_PAIR_ENTRIES >= PAIR_COUNT;
+    wire [OFFSET_W-1:0] row_begin = state == DIRECTORY_NEXT ? saved_row_begin :
+        dir_slot == 0 ? rom_data[0 +: OFFSET_W] : rom_data[OFFSET_W +: OFFSET_W];
+    wire [OFFSET_W-1:0] row_end = state == DIRECTORY_NEXT ? rom_data[0 +: OFFSET_W] :
+        dir_slot == 0 ? rom_data[OFFSET_W +: OFFSET_W] : rom_data[2*OFFSET_W +: OFFSET_W];
+    wire split_dir = state == DIRECTORY && dir_slot == 2'(OFFSETS_PER_WORD - 1);
 
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            busy             <= 1'b0;
-            search_left_id   <= INVALID_ID;
-            search_right_id  <= INVALID_ID;
-            entry_idx        <= INVALID_PTR;
-            bucket_count     <= 32'd0;
-            entry_count      <= 32'd0;
-            done             <= 1'b0;
-            match_valid      <= 1'b0;
-            merge_token_id   <= INVALID_ID;
-            merge_score_rank <= INVALID_SCORE;
-        end else begin
-            done         <= 1'b0;
-            bucket_count <= pair_meta[0];
-            entry_count  <= pair_meta[1];
+    // Search bounds use global entry indices, not ROM word addresses: [begin, end).
+    wire even_valid = probe_base >= search_begin;
+    wire odd_valid = probe_base + OFFSET_W'(1) < search_end;
+    wire [TOKEN_ID_W-1:0] even_key = rom_data[TOKEN_ID_W +: TOKEN_ID_W];
+    wire [TOKEN_ID_W-1:0] odd_key = rom_data[ENTRY_W+TOKEN_ID_W +: TOKEN_ID_W];
+    wire even_hit = even_valid && target_right_id == even_key;
+    wire odd_hit = odd_valid && target_right_id == odd_key;
+    wire [TOKEN_ID_W-1:0] result_id = even_hit ? rom_data[0 +: TOKEN_ID_W] :
+        rom_data[ENTRY_W +: TOKEN_ID_W];
 
-            if (start && !busy) begin
-                search_left_id   <= left_token_id;
-                search_right_id  <= right_token_id;
-                match_valid      <= 1'b0;
-                merge_token_id   <= INVALID_ID;
-                merge_score_rank <= INVALID_SCORE;
+    // On a miss only entries strictly before or after the probed word survive.
+    wire go_left = even_valid && target_right_id < even_key;
+    wire go_right = odd_valid && target_right_id > odd_key;
+    wire [OFFSET_W-1:0] next_begin = state != PROBE ? row_begin :
+        go_right ? probe_base + OFFSET_W'(2) : search_begin;
+    wire [OFFSET_W-1:0] next_end = state != PROBE ? row_end :
+        go_left ? probe_base : search_end;
+    wire possible = state != PROBE || go_left || go_right;
+    wire search_more = possible && next_begin < next_end;
+    wire [OFFSET_W:0] bounds_sum = {1'b0,next_begin} + {1'b0,next_end};
+    // Each word holds two entries: floor(midpoint / 2) = floor(sum / 4).
+    wire [ROM_ADDR_W-1:0] next_word = bounds_sum[OFFSET_W:2];
 
-                if ((pair_meta[0] == 0) || (pair_meta[1] == 0)) begin
-                    done <= 1'b1;
-                end else begin
-                    entry_idx <= pair_bucket_head[pair_hash(left_token_id, right_token_id, pair_meta[0])];
-                    busy      <= 1'b1;
-                end
-            end else if (busy) begin
-                if ((entry_idx == INVALID_PTR) || (entry_idx >= entry_count)) begin
-                    busy <= 1'b0;
-                    done <= 1'b1;
-                end else if ((pair_left_id[entry_idx] == search_left_id) &&
-                             (pair_right_id[entry_idx] == search_right_id)) begin
-                    busy             <= 1'b0;
-                    done             <= 1'b1;
-                    match_valid      <= 1'b1;
-                    merge_token_id   <= pair_merged_id[entry_idx];
-                    merge_score_rank <= pair_score_rank[entry_idx];
-                end else begin
-                    entry_idx <= pair_next[entry_idx];
+    always_comb begin
+        rom_rd_en = 0;
+        rom_addr = 0;
+        case (state)
+            IDLE: begin
+                rom_rd_en = start && valid_input;
+                rom_addr = ROM_ADDR_W'(left_token_id[TOKEN_ID_W-1:0] /
+                                      TOKEN_ID_W'(OFFSETS_PER_WORD));
+            end
+            DIRECTORY, DIRECTORY_NEXT: begin
+                if (split_dir) begin
+                    rom_rd_en = 1;
+                    rom_addr = ROM_ADDR_W'(dir_word_addr) + ROM_ADDR_W'(1);
+                end else if (search_more) begin
+                    rom_rd_en = 1;
+                    rom_addr = ROM_ADDR_W'(ENTRY_BASE) + next_word;
                 end
             end
+            PROBE: begin
+                if (search_more && !(even_hit || odd_hit)) begin
+                    rom_rd_en = 1;
+                    rom_addr = ROM_ADDR_W'(ENTRY_BASE) + next_word;
+                end
+            end
+            default: ;
+        endcase
+    end
+
+    // Consume the current result and launch the next synchronous read together.
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= IDLE;
+            done <= 0;
+            match_valid <= 0;
+            merge_score_rank <= '1;
+            target_right_id <= 0;
+            dir_slot <= 0;
+            dir_word_addr <= 0;
+            saved_row_begin <= 0;
+            search_begin <= 0;
+            search_end <= 0;
+            probe_base <= 0;
+        end else begin
+            done <= 0;
+            case (state)
+                IDLE: begin
+                    if (start) begin
+                        match_valid <= 0;
+                        merge_score_rank <= '1;
+                        if (!valid_input) begin
+                            done <= 1;
+                        end else begin
+                            target_right_id <= right_token_id[TOKEN_ID_W-1:0];
+                            dir_slot <= 2'(left_token_id[TOKEN_ID_W-1:0] %
+                                           TOKEN_ID_W'(OFFSETS_PER_WORD));
+                            dir_word_addr <= rom_addr[DIR_ADDR_W-1:0];
+                            state <= DIRECTORY;
+                        end
+                    end
+                end
+                DIRECTORY, DIRECTORY_NEXT: begin
+                    if (split_dir) begin
+                        saved_row_begin <= rom_data[2*OFFSET_W +: OFFSET_W];
+                        state <= DIRECTORY_NEXT;
+                    end else if (search_more) begin
+                        search_begin <= next_begin;
+                        search_end <= next_end;
+                        probe_base <= {next_word,1'b0};
+                        state <= PROBE;
+                    end else begin
+                        done <= 1;
+                        state <= IDLE;
+                    end
+                end
+                PROBE: begin
+                    if (even_hit || odd_hit) begin
+                        match_valid <= 1;
+                        merge_score_rank <= SCORE_W'(result_id);
+                        done <= 1;
+                        state <= IDLE;
+                    end else if (search_more) begin
+                        search_begin <= next_begin;
+                        search_end <= next_end;
+                        probe_base <= {next_word,1'b0};
+                    end else begin
+                        done <= 1;
+                        state <= IDLE;
+                    end
+                end
+                default: state <= IDLE;
+            endcase
         end
     end
 endmodule

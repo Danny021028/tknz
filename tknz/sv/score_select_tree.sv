@@ -17,9 +17,7 @@ module score_select_tree #(
     input  logic [$clog2(MAX_TOKENS):0]  write_idx,
     input  logic [SCORE_W-1:0]           write_score,
 
-    input  logic                         inv_en,
-    input  logic [$clog2(MAX_TOKENS):0]  inv_idx,
-
+    output logic [SCORE_W-1:0]           best_score,
     output logic                         best_valid,
     output logic [$clog2(MAX_TOKENS):0]  best_idx
 );
@@ -66,7 +64,8 @@ module score_select_tree #(
         end
     endgenerate
 
-    assign best_valid = (score_tree[LEVELS][0] != INVALID_SCORE);
+    assign best_score = score_tree[LEVELS][0];
+    assign best_valid = (best_score != INVALID_SCORE);
     assign best_idx   = idx_tree[LEVELS][0];
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -82,9 +81,6 @@ module score_select_tree #(
 
             if (write_en && (write_idx != INVALID_PTR))
                 score_reg[write_idx] <= write_score;
-
-            if (inv_en && (inv_idx != INVALID_PTR))
-                score_reg[inv_idx] <= INVALID_SCORE;
         end
     end
 endmodule
@@ -103,8 +99,8 @@ module score_compare #(
 );
 
     always_comb begin
-        if ((b_score < a_score) ||
-            ((b_score == a_score) && (b_idx < a_idx))) begin
+        // Every index in the left subtree precedes every index in the right.
+        if (b_score < a_score) begin
             y_idx   = b_idx;
             y_score = b_score;
         end else begin

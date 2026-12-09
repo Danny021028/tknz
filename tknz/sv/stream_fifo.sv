@@ -1,5 +1,6 @@
 `timescale 1ns/1ps
 
+// Keep the RAM write separate from resettable FIFO control for RAM inference.
 module stream_fifo #(
     parameter int WIDTH = 64,
     parameter int DEPTH = 16
@@ -42,16 +43,17 @@ module stream_fifo #(
         end
     endfunction
 
+    always_ff @(posedge clk)
+        if (rst_n && push) mem[wr_ptr] <= in_data;
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             wr_ptr <= '0;
             rd_ptr <= '0;
             count  <= '0;
         end else begin
-            if (push) begin
-                mem[wr_ptr] <= in_data;
-                wr_ptr      <= ptr_next(wr_ptr);
-            end
+            if (push)
+                wr_ptr <= ptr_next(wr_ptr);
 
             if (pop)
                 rd_ptr <= ptr_next(rd_ptr);
